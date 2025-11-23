@@ -56,7 +56,7 @@ const TextQuestionForm = (props: TTextQuestionProps) => {
             subType: props.subType,
           }
         : {
-            title: '',
+            title: '無題の質問',
             description: '',
             placeholder: '',
             type: EQuestionType.Text,
@@ -67,9 +67,14 @@ const TextQuestionForm = (props: TTextQuestionProps) => {
 
   async function onSubmit(values: z.infer<typeof formSchema>) {
     setIsloading(true)
+    // Ensure title is not empty
+    const submittedValues = {
+      ...values,
+      title: values.title.trim() || '無題の質問',
+    }
     // This will be type-safe and validated.
-    if (props.mode === 'add') await props.onSubmit(values)
-    else await props.onEdit(values)
+    if (props.mode === 'add') await props.onSubmit(submittedValues)
+    else await props.onEdit(submittedValues)
     setIsloading(false)
     form.reset()
   }
@@ -89,14 +94,14 @@ const TextQuestionForm = (props: TTextQuestionProps) => {
           name="title"
           render={({ field }) => (
             <FormItem>
-              <FormLabel>Title</FormLabel>
+              <FormLabel>タイトル</FormLabel>
               <FormDescription>
-                Title that will be shown to the user.
+                ユーザーに表示される質問のタイトル
               </FormDescription>
               <FormControl>
                 <Input
                   type="text"
-                  placeholder="Enter question title"
+                  placeholder="質問のタイトルを入力"
                   {...field}
                 />
               </FormControl>
@@ -109,16 +114,12 @@ const TextQuestionForm = (props: TTextQuestionProps) => {
           name="description"
           render={({ field }) => (
             <FormItem>
-              <FormLabel>Description</FormLabel>
+              <FormLabel>説明</FormLabel>
               <FormDescription>
-                A description that will be shown to the user just like this one
+                ユーザーに表示される質問の説明文
               </FormDescription>
               <FormControl>
-                <Input
-                  type="text"
-                  placeholder="Enter question description"
-                  {...field}
-                />
+                <Input type="text" placeholder="質問の説明を入力" {...field} />
               </FormControl>
               <FormMessage />
             </FormItem>
@@ -129,10 +130,16 @@ const TextQuestionForm = (props: TTextQuestionProps) => {
           name="placeholder"
           render={({ field }) => (
             <FormItem>
-              <FormLabel>Placeholder</FormLabel>
-              <FormDescription>Placeholder for this question</FormDescription>
+              <FormLabel>プレースホルダー</FormLabel>
+              <FormDescription>
+                入力欄に表示されるヒントテキスト
+              </FormDescription>
               <FormControl>
-                <Input type="text" placeholder="Hold my place" {...field} />
+                <Input
+                  type="text"
+                  placeholder="例: お名前を入力してください"
+                  {...field}
+                />
               </FormControl>
               <FormMessage />
             </FormItem>
@@ -143,7 +150,7 @@ const TextQuestionForm = (props: TTextQuestionProps) => {
           name="subType"
           render={({ field }) => (
             <FormItem>
-              <FormLabel>Input type</FormLabel>
+              <FormLabel>入力タイプ</FormLabel>
               <FormControl>
                 <RadioGroup
                   onValueChange={field.onChange}
@@ -175,7 +182,7 @@ const TextQuestionForm = (props: TTextQuestionProps) => {
         />
         {props.mode === 'add' ? (
           <Button type="submit" loading={isLoading}>
-            Add Question
+            質問を追加
           </Button>
         ) : (
           <Button
@@ -183,7 +190,7 @@ const TextQuestionForm = (props: TTextQuestionProps) => {
             disabled={!form.formState.isDirty}
             loading={isLoading}
           >
-            Edit Question
+            質問を編集
           </Button>
         )}
       </form>

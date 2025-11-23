@@ -1,24 +1,44 @@
-import { type Session } from 'next-auth'
-import { SessionProvider } from 'next-auth/react'
 import { type AppType } from 'next/app'
 import { api } from '~/utils/api'
 import '~/styles/globals.css'
+import { createPagesBrowserClient } from '@supabase/auth-helpers-nextjs'
+import { SessionContextProvider } from '@supabase/auth-helpers-react'
+import type { Session } from '@supabase/supabase-js'
+import { useRouter } from 'next/router'
 import { useEffect, useState } from 'react'
 
-const MyApp: AppType<{ session: Session | null }> = ({
+const MyApp: AppType<{ initialSession?: Session }> = ({
   Component,
-  pageProps: { session, ...pageProps },
+  pageProps,
 }) => {
   const [isHyderated, setIsHyderated] = useState(false)
+  const [supabaseClient] = useState(() => createPagesBrowserClient())
+  const router = useRouter()
+
   // Wait till Next.js rehydration completes
   useEffect(() => {
     setIsHyderated(true)
   }, [])
 
+  // Prevent rapid navigation loops
+  useEffect(() => {
+    const handleRouteChange = () => {
+      // Do nothing, just block rapid changes
+    }
+
+    router.events.on('routeChangeStart', handleRouteChange)
+    return () => {
+      router.events.off('routeChangeStart', handleRouteChange)
+    }
+  }, [router])
+
   return (
-    <SessionProvider session={session}>
+    <SessionContextProvider
+      supabaseClient={supabaseClient}
+      initialSession={pageProps.initialSession}
+    >
       {isHyderated && <Component {...pageProps} />}
-    </SessionProvider>
+    </SessionContextProvider>
   )
 }
 

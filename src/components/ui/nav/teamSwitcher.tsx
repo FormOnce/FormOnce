@@ -38,9 +38,9 @@ import {
   SelectValue,
 } from '@components/ui/select'
 import type { Workspace } from '@prisma/client'
+import { useSupabaseClient, useUser } from '@supabase/auth-helpers-react'
 import { api } from '@utils/api'
 import { cn } from '@utils/cn'
-import { useSession } from 'next-auth/react'
 import { useWorkspaceStore } from '~/store'
 import { Icons } from '../icons'
 
@@ -85,13 +85,15 @@ interface TeamSwitcherProps extends PopoverTriggerProps {
 }
 
 export function TeamSwitcher({ className }: TeamSwitcherProps) {
-  const { update: updateSession, data: session } = useSession()
+  const user = useUser()
+  const supabase = useSupabaseClient()
 
   const { data: workspaces, refetch: refetchWorkspaces } =
     api.workspace.getAll.useQuery(undefined, {
       refetchOnMount: false,
       refetchOnWindowFocus: false,
-    })
+      refetchOnReconnect: false,
+    }) as { data: Workspace[] | undefined; refetch: () => Promise<any> }
 
   const addWorkspace = api.workspace.create.useMutation()
 
@@ -105,30 +107,59 @@ export function TeamSwitcher({ className }: TeamSwitcherProps) {
 
   const groups = React.useMemo(() => getGroups(workspaces), [workspaces])
 
-  React.useEffect(() => {
-    const sessionHasWorkspace = session?.user.workspaceId
+  const [hasInitialized, setHasInitialized] = React.useState(false)
 
-    if (sessionHasWorkspace) {
+  React.useEffect(() => {
+    // Only run once when workspaces are loaded
+    if (!workspaces || workspaces.length === 0 || hasInitialized) return
+
+    // Get workspaceId from user metadata if it exists
+    const userWorkspaceId = user?.user_metadata?.workspaceId
+
+    if (userWorkspaceId) {
       const workspace = workspaces?.find(
-        (workspace) => workspace.id === session.user.workspaceId,
+        (workspace) => workspace.id === userWorkspaceId,
       )
-      setSelectedWorkspace({
-        name: workspace?.isPersonal ? 'Personal' : workspace?.name ?? '',
-        id: workspace?.id ?? '',
-      })
+      if (workspace) {
+        setSelectedWorkspace({
+          name: workspace?.isPersonal ? 'Personal' : workspace?.name ?? '',
+          id: workspace?.id ?? '',
+        })
+        setHasInitialized(true)
+      }
     } else {
-      const defaultWorkspace = groups[0]?.teams[0]!
-      if (defaultWorkspace) handleUpdateWorkspace(defaultWorkspace)
+      const defaultWorkspace = groups[0]?.teams[0]
+      if (defaultWorkspace) {
+        setSelectedWorkspace(defaultWorkspace)
+        setHasInitialized(true)
+
+        // Update workspaceId in user metadata
+        if (user) {
+          supabase.auth
+            .updateUser({
+              data: {
+                workspaceId: defaultWorkspace.id,
+              },
+            })
+            .catch(console.error)
+        }
+      }
     }
-  }, [groups])
+  }, [workspaces?.length, hasInitialized])
 
   const handleUpdateWorkspace = async (team: Team) => {
     setSelectedWorkspace(team)
     setOpen(false)
-    // update workspaceId in session
-    await updateSession({
-      workspaceId: team.id,
-    })
+
+    // Update workspaceId in user metadata
+    if (user) {
+      await supabase.auth.updateUser({
+        data: {
+          workspaceId: team.id,
+        },
+      })
+    }
+
     // refresh
     window.location.reload()
   }

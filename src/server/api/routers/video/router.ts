@@ -1,304 +1,328 @@
-import {
-  CompleteMultipartUploadCommand,
-  CreateMultipartUploadCommand,
-  ListPartsCommand,
-  PutBucketCorsCommand,
-  PutObjectCommand,
-  S3Client,
-} from '@aws-sdk/client-s3'
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
-import { createTRPCRouter, protectedProcedure } from '~/server/api/trpc'
-
-import { createHash } from 'crypto'
+import { randomUUID } from 'crypto'
 import { z } from 'zod'
+import { getSupabaseAdmin } from '~/lib/supabase'
+import {
+  createTRPCRouter,
+  protectedProcedure,
+  publicProcedure,
+} from '~/server/api/trpc'
 
-const s3Client = new S3Client({
-  endpoint: process.env.BACKBLAZE_ENDPOINT!,
-  region: 'us-east-005',
-  credentials: {
-    accessKeyId: process.env.BACKBLAZE_KEY_ID!,
-    secretAccessKey: process.env.BACKBLAZE_APPLICATION_KEY!,
-  },
-})
+const VIDEOS_BUCKET = 'videos'
+const MAX_FILE_SIZE = 500 * 1024 * 1024 // 500MB in bytes
+const ALLOWED_VIDEO_TYPES = [
+  'video/mp4',
+  'video/quicktime',
+  'video/x-msvideo',
+  'video/webm',
+]
 
 export const videoRouter = createTRPCRouter({
-  getChunkUploadUrl: protectedProcedure
+  // Get signed upload URL for direct upload from client
+  getUploadUrl: protectedProcedure
     .input(
       z.object({
         filename: z.string(),
-        chunkNumber: z.number(),
         fileType: z.string(),
+        fileSize: z.number().optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const { filename, chunkNumber, fileType } = input
+      const { filename, fileType, fileSize } = input
+      const userId = ctx.session?.user?.id || 'anonymous'
 
-      // Create a unique key for each chunk
-      const chunkKey = `uploads/${filename}.part${chunkNumber}`
-      console.log('chunkKey', chunkKey)
-
-      const command = new PutObjectCommand({
-        Bucket: process.env.BACKBLAZE_BUCKET_NAME!,
-        Key: chunkKey,
-        ContentType: fileType,
-        ACL: 'private',
-      })
-
-      // Generate the signed URL for chunk upload
-      try {
-        const uploadUrl = await getSignedUrl(s3Client, command, {
-          expiresIn: 300,
-          signableHeaders: new Set(['host', 'content-type']),
-        })
-        return {
-          uploadUrl,
-          chunkKey,
-          bucket: process.env.B2_BUCKET_NAME,
-          region: 'us-east-005',
-        }
-      } catch (error) {
-        console.error('Error generating signed URL for chunk:', error)
-        throw new Error('Failed to generate upload URL for chunk')
-      }
-    }),
-
-  initializeMultipartUpload: protectedProcedure
-    .input(z.object({ filename: z.string(), fileType: z.string() }))
-    .mutation(async ({ input }) => {
-      const { filename, fileType } = input
-
-      try {
-        const command = new CreateMultipartUploadCommand({
-          Bucket: process.env.BACKBLAZE_BUCKET_NAME!,
-          Key: `uploads/${filename}`,
-          ContentType: fileType,
-        })
-
-        const { UploadId } = await s3Client.send(command)
-        return { uploadId: UploadId }
-      } catch (error) {
-        console.error('Error initializing multipart upload:', error)
-        throw new Error('Failed to initialize upload')
-      }
-    }),
-
-  finalizeUploadAndStream: protectedProcedure
-    .input(
-      z.object({
-        filename: z.string(),
-        uploadId: z.string(),
-        title: z.string(),
-        parts: z.array(
-          z.object({
-            ETag: z.string(),
-            PartNumber: z.number(),
-          }),
-        ),
-      }),
-    )
-    .mutation(async ({ input }) => {
-      const { filename, uploadId, title, parts } = input
-
-      try {
-        console.log('Finalizing upload with parts:', parts) // Debug log
-
-        // Validate parts array
-        if (!parts.length) {
-          throw new Error('No parts provided for multipart upload completion')
-        }
-
-        // Sort parts by part number
-        const sortedParts = parts.sort((a, b) => a.PartNumber - b.PartNumber)
-
-        const completeCommand = new CompleteMultipartUploadCommand({
-          Bucket: process.env.BACKBLAZE_BUCKET_NAME!,
-          Key: `uploads/${filename}`,
-          UploadId: uploadId,
-          MultipartUpload: {
-            Parts: sortedParts,
-          },
-        })
-
-        console.log(
-          'Complete command:',
-          JSON.stringify(completeCommand, null, 2),
-        ) // Debug log
-
-        const completeResponse = await s3Client.send(completeCommand)
-        console.log('Complete response:', completeResponse) // Debug log
-
-        // Create video in Bunny.net Stream
-        const bunnyResponse = await fetch(
-          `https://video.bunnycdn.com/library/${process.env.BUNNY_LIBRARY_ID}/videos`,
-          {
-            method: 'POST',
-            headers: {
-              Accept: 'application/json',
-              'Content-Type': 'application/json',
-              AccessKey: process.env.BUNNY_API_KEY!,
-            },
-            body: JSON.stringify({
-              title,
-              url: `${process.env.BACKBLAZE_PUBLIC_URL}/uploads/${filename}`,
-            }),
-          },
-        )
-
-        const bunnyData = await bunnyResponse.json()
-        return {
-          videoId: bunnyData.guid,
-          playbackUrl: `${process.env.BUNNY_STREAM_URL}/${bunnyData.guid}/play.m3u8`,
-          thumbnailUrl: `${process.env.BUNNY_STREAM_URL}/${bunnyData.guid}/thumbnail.jpg`,
-        }
-      } catch (error) {
-        console.error('Error finalizing upload:', error)
-        if (error instanceof Error) {
-          throw new Error(`Failed to finalize upload: ${error.message}`)
-        }
-        throw new Error('Failed to finalize upload')
-      }
-    }),
-
-  createVideo: protectedProcedure
-    .input(
-      z.object({
-        title: z.string(),
-      }),
-    )
-    .mutation(async ({ input }) => {
-      try {
-        const response = await fetch(
-          `https://video.bunnycdn.com/library/${process.env.BUNNY_LIBRARY_ID}/videos`,
-          {
-            method: 'POST',
-            headers: {
-              Accept: 'application/json',
-              'Content-Type': 'application/json',
-              AccessKey: process.env.BUNNY_API_KEY!,
-            },
-            body: JSON.stringify({
-              title: input.title,
-            }),
-          },
-        )
-
-        if (!response.ok) {
-          throw new Error(`Failed to create video: ${response.statusText}`)
-        }
-
-        const data = await response.json()
-        return {
-          videoId: data.guid,
-        }
-      } catch (error) {
-        console.error('Error in createVideo:', error)
+      // Validate file type
+      if (!ALLOWED_VIDEO_TYPES.includes(fileType)) {
         throw new Error(
-          error instanceof Error ? error.message : 'Failed to create video',
+          `対応していないファイル形式です。対応形式: ${ALLOWED_VIDEO_TYPES.join(
+            ', ',
+          )}`,
         )
+      }
+
+      // Validate file size if provided
+      if (fileSize && fileSize > MAX_FILE_SIZE) {
+        throw new Error(
+          `ファイルサイズが大きすぎます。最大${
+            MAX_FILE_SIZE / 1024 / 1024
+          }MBまでです。`,
+        )
+      }
+
+      // Create unique file path
+      const timestamp = Date.now()
+      const sanitizedFilename = filename.replace(/[^a-zA-Z0-9.-]/g, '_')
+      const filePath = `${userId}/${timestamp}_${sanitizedFilename}`
+
+      // Generate signed upload URL (valid for 1 hour)
+      const { data, error } = await getSupabaseAdmin()
+        .storage.from(VIDEOS_BUCKET)
+        .createSignedUploadUrl(filePath)
+
+      if (error) {
+        console.error('Error creating signed upload URL:', error)
+        throw new Error(`Failed to create upload URL: ${error.message}`)
+      }
+
+      return {
+        uploadUrl: data.signedUrl,
+        filePath: filePath,
+        token: data.token,
       }
     }),
 
+  // Upload thumbnail for video
+  uploadThumbnail: protectedProcedure
+    .input(
+      z.object({
+        videoId: z.string(),
+        thumbnailBase64: z.string(), // Base64 encoded image
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const { videoId, thumbnailBase64 } = input
+      const supabase = getSupabaseAdmin()
+
+      // Get video to ensure it exists and belongs to user
+      const { data: video, error: videoError } = await supabase
+        .from('Video')
+        .select()
+        .eq('id', videoId)
+        .single()
+
+      if (videoError || !video) {
+        throw new Error('Video not found')
+      }
+
+      type VideoType = {
+        userId: string
+        filePath: string
+      }
+
+      const typedVideo = video as VideoType
+
+      // Verify ownership
+      if (typedVideo.userId !== ctx.session?.user?.id) {
+        throw new Error('Unauthorized')
+      }
+
+      // Convert base64 to buffer
+      const base64Data = thumbnailBase64.replace(/^data:image\/\w+;base64,/, '')
+      const buffer = Buffer.from(base64Data, 'base64')
+
+      // Create thumbnail file path
+      const thumbnailPath = `${typedVideo.filePath}_thumbnail.jpg`
+
+      // Upload thumbnail to Supabase Storage
+      const { error: uploadError } = await supabase.storage
+        .from(VIDEOS_BUCKET)
+        .upload(thumbnailPath, buffer, {
+          contentType: 'image/jpeg',
+          upsert: true,
+        })
+
+      if (uploadError) {
+        console.error('Error uploading thumbnail:', uploadError)
+        throw new Error(`Failed to upload thumbnail: ${uploadError.message}`)
+      }
+
+      // Get public URL for thumbnail
+      const { data: urlData } = supabase.storage
+        .from(VIDEOS_BUCKET)
+        .getPublicUrl(thumbnailPath)
+
+      // Update video with thumbnail URL
+      const { error: updateError } = await supabase
+        .from('Video')
+        .update({ thumbnailUrl: urlData.publicUrl })
+        .eq('id', videoId)
+
+      if (updateError) {
+        console.error('Error updating video with thumbnail:', updateError)
+        throw new Error(`Failed to update video: ${updateError.message}`)
+      }
+
+      return {
+        thumbnailUrl: urlData.publicUrl,
+      }
+    }),
+
+  // Finalize video after upload
+  finalizeVideo: protectedProcedure
+    .input(
+      z.object({
+        filePath: z.string(),
+        title: z.string(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const { filePath, title } = input
+      const supabase = getSupabaseAdmin()
+
+      // Get public URL for the video
+      const { data } = supabase.storage
+        .from(VIDEOS_BUCKET)
+        .getPublicUrl(filePath)
+
+      // Store video metadata in database
+      const { data: video, error } = await supabase
+        .from('Video')
+        .insert({
+          id: randomUUID(),
+          title: title,
+          filePath: filePath,
+          url: data.publicUrl,
+          userId: ctx.session?.user?.id || 'anonymous',
+          status: 'READY',
+          updatedAt: new Date().toISOString(),
+        } as any)
+        .select()
+        .single()
+
+      if (error || !video) {
+        console.error('Error creating video:', error)
+        throw new Error(
+          `Failed to create video: ${error?.message || 'Unknown error'}`,
+        )
+      }
+
+      type VideoType = {
+        id: string
+        filePath: string
+      }
+
+      const typedVideo = video as VideoType
+
+      return {
+        videoId: typedVideo.id,
+        url: data.publicUrl,
+        filePath: typedVideo.filePath,
+      }
+    }),
+
+  // Get video by ID
+  getVideo: publicProcedure
+    .input(
+      z.object({
+        videoId: z.string(),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      const supabase = getSupabaseAdmin()
+
+      const { data: video, error } = await supabase
+        .from('Video')
+        .select()
+        .eq('id', input.videoId)
+        .single()
+
+      if (error || !video) {
+        throw new Error('Video not found')
+      }
+
+      return video
+    }),
+
+  // Get video status (for compatibility with existing code)
   getVideoStatus: protectedProcedure
     .input(
       z.object({
         videoId: z.string(),
       }),
     )
-    .query(async ({ input }) => {
-      const response = await fetch(
-        `https://video.bunnycdn.com/library/${process.env.BUNNY_LIBRARY_ID}/videos/${input.videoId}`,
-        {
-          headers: {
-            Accept: 'application/json',
-            AccessKey: process.env.BUNNY_API_KEY!,
-          },
-        },
-      )
+    .query(async ({ ctx, input }) => {
+      const supabase = getSupabaseAdmin()
 
-      if (!response.ok) {
-        throw new Error('Failed to get video status')
+      const { data: video, error } = await supabase
+        .from('Video')
+        .select()
+        .eq('id', input.videoId)
+        .single()
+
+      if (error || !video) {
+        throw new Error('Video not found')
       }
 
-      return response.json()
-    }),
-
-  uploadVideo: protectedProcedure
-    .input(
-      z.object({
-        videoId: z.string(),
-        fileName: z.string(),
-        fileData: z.string(), // base64 encoded file
-      }),
-    )
-    .mutation(async ({ input }) => {
-      try {
-        // Convert base64 to Buffer
-        const fileBuffer = Buffer.from(input.fileData, 'base64')
-
-        // Upload to Bunny.net
-        const response = await fetch(
-          `https://video.bunnycdn.com/library/${process.env.BUNNY_LIBRARY_ID}/videos/${input.videoId}`,
-          {
-            method: 'PUT',
-            headers: {
-              Accept: 'application/json',
-              'Content-Type': 'application/octet-stream',
-              AccessKey: process.env.BUNNY_API_KEY!,
-            },
-            body: fileBuffer,
-          },
-        )
-
-        if (!response.ok) {
-          const errorText = await response.text()
-          console.error('Bunny.net API error:', {
-            status: response.status,
-            statusText: response.statusText,
-            body: errorText,
-          })
-          throw new Error(`Failed to upload video: ${response.statusText}`)
-        }
-
-        return await response.json()
-      } catch (error) {
-        console.error('Error in uploadVideo:', error)
-        throw new Error(
-          error instanceof Error ? error.message : 'Failed to upload video',
-        )
+      type VideoStatusType = {
+        status: string
+        id: string
+        title: string
+        url: string
       }
-    }),
 
-  getTusUploadUrl: protectedProcedure
-    .input(
-      z.object({
-        videoId: z.string(),
-        filename: z.string(),
-        fileType: z.string(),
-      }),
-    )
-    .mutation(({ input }) => {
-      const expirationTime = Math.floor(Date.now() / 1000) + 3600 // 1 hour from now
-      const signature = createHash('sha256')
-        .update(
-          process.env.BUNNY_LIBRARY_ID! +
-            process.env.BUNNY_API_KEY! +
-            expirationTime +
-            input.videoId,
-        )
-        .digest('hex')
+      const typedVideo = video as VideoStatusType
 
       return {
-        uploadUrl: 'https://video.bunnycdn.com/tusupload',
-        headers: {
-          AuthorizationSignature: signature,
-          AuthorizationExpire: expirationTime.toString(),
-          VideoId: input.videoId,
-          LibraryId: process.env.BUNNY_LIBRARY_ID!,
-        },
-        metadata: {
-          filetype: input.fileType,
-          title: input.filename,
-        },
+        status: typedVideo.status,
+        videoId: typedVideo.id,
+        title: typedVideo.title,
+        url: typedVideo.url,
       }
     }),
+
+  // Delete video
+  deleteVideo: protectedProcedure
+    .input(
+      z.object({
+        videoId: z.string(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const supabase = getSupabaseAdmin()
+
+      const { data: video, error: fetchError } = await supabase
+        .from('Video')
+        .select()
+        .eq('id', input.videoId)
+        .single()
+
+      if (fetchError || !video) {
+        throw new Error('Video not found')
+      }
+
+      type VideoWithFilePath = {
+        filePath: string
+      }
+
+      const typedVideo = video as VideoWithFilePath
+
+      // Delete from storage
+      const { error } = await supabase.storage
+        .from(VIDEOS_BUCKET)
+        .remove([typedVideo.filePath])
+
+      if (error) {
+        console.error('Error deleting video from storage:', error)
+      }
+
+      // Delete from database
+      const { error: deleteError } = await supabase
+        .from('Video')
+        .delete()
+        .eq('id', input.videoId)
+
+      if (deleteError) {
+        console.error('Error deleting video from database:', deleteError)
+        throw new Error(`Failed to delete video: ${deleteError.message}`)
+      }
+
+      return { success: true }
+    }),
+
+  // List user's videos
+  listVideos: protectedProcedure.query(async ({ ctx }) => {
+    const supabase = getSupabaseAdmin()
+
+    const { data: videos, error } = await supabase
+      .from('Video')
+      .select()
+      .eq('userId', ctx.session?.user?.id || 'anonymous')
+      .order('createdAt', { ascending: false })
+
+    if (error) {
+      console.error('Error fetching videos:', error)
+      throw new Error(`Failed to fetch videos: ${error.message}`)
+    }
+
+    return videos
+  }),
 })
